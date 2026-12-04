@@ -1,0 +1,13 @@
+{
+  "fps": 20,
+  "frameCount": 299,
+  "width": 1280,
+  "height": 720,
+  "sourceDurationSeconds": 14.93,
+  "beats": {
+    "pourEnd": 3.65,
+    "dunkEnd": 7.0,
+    "rollersEnd": 10.75,
+    "jarEnd": 14.93
+  }
+}
