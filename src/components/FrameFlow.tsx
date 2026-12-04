@@ -175,17 +175,18 @@ export default function FrameFlow() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const glassRef = useRef<HTMLImageElement>(null);
   const timelineBarRef = useRef<HTMLSpanElement>(null);
-  const glideBtnRef = useRef<HTMLButtonElement>(null);
+  const glideDockRef = useRef<HTMLDivElement>(null);
   const manifestRef = useRef<Manifest | null>(null);
   const drawRef = useRef<(frame: number) => void>(() => {});
   const jumpToFractionRef = useRef<(fraction: number) => void>(() => {});
-  const toggleGlideRef = useRef<() => void>(() => {});
+  const holdGlideRef = useRef<(dir: -1 | 0 | 1) => void>(() => {});
   const [variant, setVariant] = useState<Variant>(() => (window.matchMedia('(min-width:601px)').matches ? 'desktop' : 'mobile'));
   const [readyVariant, setReadyVariant] = useState<Variant | null>(null);
   const [splashDone, setSplashDone] = useState(false);
   const [scene, setScene] = useState<Scene>('pour');
   const [footerActive, setFooterActive] = useState(false);
-  const [isGliding, setIsGliding] = useState(false);
+  const [holdDirection, setHoldDirection] = useState<-1 | 0 | 1>(0);
+  const [edgeState, setEdgeState] = useState<'start' | 'mid' | 'end'>('start');
   const finishSplash = useCallback(() => setSplashDone(true), []);
 
   useEffect(() => {
@@ -571,20 +572,24 @@ export default function FrameFlow() {
     let lastTick = 0;
     let lastDirection = 0;
     let controlling = false;
-    let gliding = false;
+    let holdDir: -1 | 0 | 1 = 0;
     let glideY = 0;
     let glideStartTime = 0;
     let storyStart = 0;
     let storyDistance = 1;
     let footerStart = Infinity;
     let footerShown = false;
+    let currentEdge: 'start' | 'mid' | 'end' = 'start';
     const recentProgrammaticYs: number[] = [];
 
+    const getMaxScroll = () =>
+      Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
+
     const stopGlide = () => {
-      if (!gliding) return;
-      gliding = false;
+      if (holdDir === 0) return;
+      holdDir = 0;
       glideStartTime = 0;
-      setIsGliding(false);
+      setHoldDirection(0);
     };
 
     const recordProgrammaticScroll = (targetY: number) => {
@@ -599,11 +604,17 @@ export default function FrameFlow() {
       footerStart = (footerRef.current?.getBoundingClientRect().top ?? Infinity) + window.scrollY;
     };
 
-    const updateFooter = () => {
-      const next = window.scrollY >= footerStart - 72;
+    const updateFooter = (scrollY = window.scrollY) => {
+      const next = scrollY >= footerStart - 72;
       if (next !== footerShown) {
         footerShown = next;
         setFooterActive(next);
+      }
+      const maxY = getMaxScroll();
+      const nextEdge: 'start' | 'mid' | 'end' = scrollY <= 3 ? 'start' : scrollY >= maxY - 3 ? 'end' : 'mid';
+      if (nextEdge !== currentEdge) {
+        currentEdge = nextEdge;
+        setEdgeState(nextEdge);
       }
     };
 
@@ -616,33 +627,32 @@ export default function FrameFlow() {
       const elapsed = lastTick ? Math.min((now - lastTick) / 1000, 0.05) : 0.016;
       lastTick = now;
 
-      if (gliding) {
+      if (holdDir !== 0) {
         if (!glideStartTime) glideStartTime = now;
         const glideElapsed = (now - glideStartTime) / 1000;
-        const endY = Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
-        const remaining = endY - glideY;
+        const endY = getMaxScroll();
+        const remaining = holdDir > 0 ? endY - glideY : glideY;
         if (remaining <= 0.5) {
-          glideY = endY;
+          glideY = holdDir > 0 ? endY : 0;
           position = clamp(glideY - storyStart, 0, storyDistance);
           goal = position;
           lastTick = 0;
           lastDirection = 0;
           controlling = false;
-          stopGlide();
-          recordProgrammaticScroll(endY);
-          updateFooter();
+          recordProgrammaticScroll(glideY);
+          updateFooter(glideY);
           render();
           return;
         }
-        const ramp = Math.max(0.15, smooth(clamp(glideElapsed / 0.35)));
-        const tail = remaining < 240 ? Math.max(0.18, smooth(remaining / 240)) : 1;
-        const baseSpeed = storyDistance / 7.2;
+        const ramp = Math.max(0.2, smooth(clamp(glideElapsed / 0.25)));
+        const tail = remaining < 160 ? Math.max(0.2, smooth(remaining / 160)) : 1;
+        const baseSpeed = storyDistance / 6.5;
         const step = Math.min(remaining, Math.max(0.5, baseSpeed * ramp * tail * elapsed));
-        glideY += step;
+        glideY += holdDir * step;
         position = clamp(glideY - storyStart, 0, storyDistance);
         goal = position;
         recordProgrammaticScroll(glideY);
-        updateFooter();
+        updateFooter(glideY);
         render();
         raf = requestAnimationFrame(tick);
         return;
@@ -697,9 +707,9 @@ export default function FrameFlow() {
       queue(event.deltaY * unit, event);
     };
     const onTouchStart = (event: TouchEvent) => {
-      if (!gliding) return;
+      if (holdDir === 0) return;
       const target = event.target as Node | null;
-      if (target && glideBtnRef.current?.contains(target)) return;
+      if (target && glideDockRef.current?.contains(target)) return;
       if (raf) {
         cancelAnimationFrame(raf);
         raf = 0;
@@ -753,7 +763,7 @@ export default function FrameFlow() {
       stopGlide();
       position = clamp(currentY - storyStart, 0, storyDistance);
       goal = position;
-      updateFooter();
+      updateFooter(currentY);
       render();
     };
 
@@ -761,13 +771,12 @@ export default function FrameFlow() {
       if (!frameCount) return;
       const prevDistance = storyDistance;
       measure();
-      if ((gliding || controlling) && raf) {
+      if ((holdDir !== 0 || controlling) && raf) {
         const safePrev = Math.max(1, prevDistance);
         position = clamp((position / safePrev) * storyDistance, 0, storyDistance);
         goal = clamp((goal / safePrev) * storyDistance, 0, storyDistance);
-        if (gliding) {
-          const endY = Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
-          glideY = clamp(window.scrollY, 0, endY);
+        if (holdDir !== 0) {
+          glideY = clamp(window.scrollY, 0, getMaxScroll());
         }
         updateFooter();
         render();
@@ -801,8 +810,8 @@ export default function FrameFlow() {
       if (!raf) raf = requestAnimationFrame(tick);
     };
 
-    toggleGlideRef.current = () => {
-      if (gliding) {
+    holdGlideRef.current = (dir: -1 | 0 | 1) => {
+      if (dir === 0) {
         if (raf) {
           cancelAnimationFrame(raf);
           raf = 0;
@@ -814,26 +823,33 @@ export default function FrameFlow() {
         return;
       }
       measure();
-      const endY = Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
+      const endY = getMaxScroll();
       if (reducedMotion) {
-        window.scrollTo({ top: endY, behavior: 'auto' });
+        window.scrollTo({ top: dir > 0 ? endY : 0, behavior: 'auto' });
         return;
       }
-      if (window.scrollY >= endY - 4) return;
-      glideY = window.scrollY;
+      glideY = clamp(window.scrollY, 0, endY);
+      if ((dir > 0 && glideY >= endY - 1) || (dir < 0 && glideY <= 1)) {
+        holdDir = dir;
+        setHoldDirection(dir);
+        return;
+      }
       glideStartTime = 0;
       lastTick = 0;
-      gliding = true;
+      holdDir = dir;
       controlling = true;
-      setIsGliding(true);
+      setHoldDirection(dir);
       if (!raf) raf = requestAnimationFrame(tick);
     };
+
+    const onWindowBlur = () => holdGlideRef.current(0);
 
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', sync);
+    window.addEventListener('blur', onWindowBlur);
     window.visualViewport?.addEventListener('resize', sync);
     window.addEventListener('orientationchange', sync);
     document.addEventListener('visibilitychange', sync);
@@ -846,13 +862,14 @@ export default function FrameFlow() {
       active = false;
       if (raf) cancelAnimationFrame(raf);
       jumpToFractionRef.current = () => {};
-      toggleGlideRef.current = () => {};
-      setIsGliding(false);
+      holdGlideRef.current = () => {};
+      setHoldDirection(0);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('wheel', onWheel);
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', sync);
+      window.removeEventListener('blur', onWindowBlur);
       window.visualViewport?.removeEventListener('resize', sync);
       window.removeEventListener('orientationchange', sync);
       document.removeEventListener('visibilitychange', sync);
@@ -867,8 +884,22 @@ export default function FrameFlow() {
     event.preventDefault();
     jumpToFractionRef.current(0);
   };
-  const toggleGlide = () => {
-    toggleGlideRef.current();
+  const startHold = (dir: -1 | 1, event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable
+    }
+    holdGlideRef.current(dir);
+  };
+  const endHold = () => {
+    holdGlideRef.current(0);
+  };
+  const onHoldKeyDown = (dir: -1 | 1, event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.repeat || (event.key !== ' ' && event.key !== 'Enter')) return;
+    event.preventDefault();
+    holdGlideRef.current(dir);
   };
 
   return (
@@ -940,17 +971,7 @@ export default function FrameFlow() {
             <div className="film-timeline" aria-hidden="true">
               <span ref={timelineBarRef} />
             </div>
-            <span className="film-scroll-hint">{variant === 'mobile' ? 'SWIPE TO EXPLORE' : 'SCROLL TO FOLLOW THE FLOW ↓'}</span>
-            <button
-              ref={glideBtnRef}
-              type="button"
-              className={`mobile-glide-btn${isGliding ? ' is-gliding' : ''}`}
-              onClick={toggleGlide}
-              aria-pressed={isGliding}
-            >
-              {isGliding ? 'PAUSE GLIDE' : 'GLIDE TO END'}
-              <span aria-hidden="true">{isGliding ? '❚❚' : '↓'}</span>
-            </button>
+            <span className="film-scroll-hint">{variant === 'mobile' ? 'SWIPE / HOLD' : 'SCROLL TO FOLLOW THE FLOW ↓'}</span>
           </section>
         </div>
       </main>
@@ -994,6 +1015,43 @@ export default function FrameFlow() {
         </div>
         <small>© 2026 ORŪ TEA</small>
       </footer>
+      {splashDone && (
+        <div ref={glideDockRef} className={`mobile-glide-dock${footerActive ? ' is-footer' : ''}`} role="group" aria-label="Hold to glide story">
+          <button
+            type="button"
+            className={`mobile-glide-btn${holdDirection === -1 ? ' is-active' : ''}${edgeState === 'start' ? ' at-edge' : ''}`}
+            aria-label="Hold to glide to start"
+            onPointerDown={(e) => startHold(-1, e)}
+            onPointerUp={endHold}
+            onPointerCancel={endHold}
+            onLostPointerCapture={endHold}
+            onKeyDown={(e) => onHoldKeyDown(-1, e)}
+            onKeyUp={endHold}
+            onBlur={endHold}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <span aria-hidden="true">↑</span>
+            START
+          </button>
+          <span className="mobile-glide-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className={`mobile-glide-btn${holdDirection === 1 ? ' is-active' : ''}${edgeState === 'end' ? ' at-edge' : ''}`}
+            aria-label="Hold to glide to end"
+            onPointerDown={(e) => startHold(1, e)}
+            onPointerUp={endHold}
+            onPointerCancel={endHold}
+            onLostPointerCapture={endHold}
+            onKeyDown={(e) => onHoldKeyDown(1, e)}
+            onKeyUp={endHold}
+            onBlur={endHold}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            END
+            <span aria-hidden="true">↓</span>
+          </button>
+        </div>
+      )}
       {!splashDone && <Splash done={finishSplash} ready={readyVariant === variant} variant={variant} />}
     </div>
   );
