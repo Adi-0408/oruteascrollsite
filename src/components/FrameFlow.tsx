@@ -33,9 +33,15 @@ const videoProgress = (scrollProgress: number, manifest: Manifest) => {
   return 1;
 };
 
+let canUseImageBitmap = typeof createImageBitmap === 'function';
+
 async function decodeImageBlob(blob: Blob): Promise<CanvasImageSource> {
-  if (typeof createImageBitmap === 'function') {
-    return createImageBitmap(blob);
+  if (canUseImageBitmap) {
+    try {
+      return await createImageBitmap(blob);
+    } catch {
+      canUseImageBitmap = false;
+    }
   }
   const url = URL.createObjectURL(blob);
   try {
@@ -169,14 +175,17 @@ export default function FrameFlow() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const glassRef = useRef<HTMLImageElement>(null);
   const timelineBarRef = useRef<HTMLSpanElement>(null);
+  const glideBtnRef = useRef<HTMLButtonElement>(null);
   const manifestRef = useRef<Manifest | null>(null);
   const drawRef = useRef<(frame: number) => void>(() => {});
   const jumpToFractionRef = useRef<(fraction: number) => void>(() => {});
+  const toggleGlideRef = useRef<() => void>(() => {});
   const [variant, setVariant] = useState<Variant>(() => (window.matchMedia('(min-width:601px)').matches ? 'desktop' : 'mobile'));
   const [readyVariant, setReadyVariant] = useState<Variant | null>(null);
   const [splashDone, setSplashDone] = useState(false);
   const [scene, setScene] = useState<Scene>('pour');
   const [footerActive, setFooterActive] = useState(false);
+  const [isGliding, setIsGliding] = useState(false);
   const finishSplash = useCallback(() => setSplashDone(true), []);
 
   useEffect(() => {
@@ -218,8 +227,8 @@ export default function FrameFlow() {
     let firstFrameReady = false;
 
     const sourceRoot = variant === 'desktop' ? '/flow/desktop' : '/flow';
-    const decodedLimit = variant === 'desktop' ? 44 : 56;
-    const lookAhead = variant === 'desktop' ? 16 : 20;
+    const decodedLimit = variant === 'desktop' ? 40 : 36;
+    const lookAhead = variant === 'desktop' ? 16 : 18;
     const lookBehind = 6;
     const maxConcurrentChunks = 3;
     const maxConcurrentDecodes = 4;
@@ -231,6 +240,7 @@ export default function FrameFlow() {
     const fallbackBlobs = new Map<number, Blob>();
     const fallbackInFlight = new Set<number>();
     const decodingFrames = new Set<number>();
+    const failedDecodeFrames = new Set<number>();
 
     const touchDecoded = (index: number, source: CanvasImageSource) => {
       decodedCache.delete(index);
@@ -365,7 +375,7 @@ export default function FrameFlow() {
       const candidates = manifest ? priorityFrameIndices() : [0];
       for (const idx of candidates) {
         if (decodingFrames.size >= maxConcurrentDecodes) break;
-        if (decodedCache.has(idx) || decodingFrames.has(idx)) continue;
+        if (decodedCache.has(idx) || decodingFrames.has(idx) || failedDecodeFrames.has(idx)) continue;
         const blob = getFrameBlob(idx);
         if (!blob) {
           if (manifest?.chunks) {
@@ -399,6 +409,7 @@ export default function FrameFlow() {
           })
           .catch(() => {
             decodingFrames.delete(idx);
+            failedDecodeFrames.add(idx);
             pumpDecodes();
           });
       }
@@ -560,12 +571,21 @@ export default function FrameFlow() {
     let lastTick = 0;
     let lastDirection = 0;
     let controlling = false;
-    let touchY: number | undefined;
+    let gliding = false;
+    let glideY = 0;
+    let glideStartTime = 0;
     let storyStart = 0;
     let storyDistance = 1;
     let footerStart = Infinity;
     let footerShown = false;
     const recentProgrammaticYs: number[] = [];
+
+    const stopGlide = () => {
+      if (!gliding) return;
+      gliding = false;
+      glideStartTime = 0;
+      setIsGliding(false);
+    };
 
     const recordProgrammaticScroll = (targetY: number) => {
       recentProgrammaticYs.push(targetY);
@@ -595,6 +615,39 @@ export default function FrameFlow() {
       raf = 0;
       const elapsed = lastTick ? Math.min((now - lastTick) / 1000, 0.05) : 0.016;
       lastTick = now;
+
+      if (gliding) {
+        if (!glideStartTime) glideStartTime = now;
+        const glideElapsed = (now - glideStartTime) / 1000;
+        const endY = Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
+        const remaining = endY - glideY;
+        if (remaining <= 0.5) {
+          glideY = endY;
+          position = clamp(glideY - storyStart, 0, storyDistance);
+          goal = position;
+          lastTick = 0;
+          lastDirection = 0;
+          controlling = false;
+          stopGlide();
+          recordProgrammaticScroll(endY);
+          updateFooter();
+          render();
+          return;
+        }
+        const ramp = Math.max(0.15, smooth(clamp(glideElapsed / 0.35)));
+        const tail = remaining < 240 ? Math.max(0.18, smooth(remaining / 240)) : 1;
+        const baseSpeed = storyDistance / 7.2;
+        const step = Math.min(remaining, Math.max(0.5, baseSpeed * ramp * tail * elapsed));
+        glideY += step;
+        position = clamp(glideY - storyStart, 0, storyDistance);
+        goal = position;
+        recordProgrammaticScroll(glideY);
+        updateFooter();
+        render();
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+
       const remaining = goal - position;
       const absRemaining = Math.abs(remaining);
 
@@ -621,6 +674,7 @@ export default function FrameFlow() {
 
     const queue = (delta: number, event: Event) => {
       if (!frameCount || reducedMotion || !delta) return false;
+      stopGlide();
       const current = window.scrollY - storyStart;
       if (current < -0.5 || current > storyDistance + 0.5) return false;
       if ((current <= 0 && delta < 0) || (current >= storyDistance && delta > 0)) return false;
@@ -643,17 +697,17 @@ export default function FrameFlow() {
       queue(event.deltaY * unit, event);
     };
     const onTouchStart = (event: TouchEvent) => {
-      touchY = event.touches[0]?.clientY;
-    };
-    const onTouchEnd = () => {
-      touchY = undefined;
-    };
-    const onTouchMove = (event: TouchEvent) => {
-      const nextY = event.touches[0]?.clientY;
-      if (nextY === undefined || touchY === undefined) return;
-      const delta = (touchY - nextY) * 1.35;
-      touchY = nextY;
-      queue(delta, event);
+      if (!gliding) return;
+      const target = event.target as Node | null;
+      if (target && glideBtnRef.current?.contains(target)) return;
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      controlling = false;
+      lastTick = 0;
+      recentProgrammaticYs.length = 0;
+      stopGlide();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (
@@ -687,7 +741,7 @@ export default function FrameFlow() {
       if (controlling && recentProgrammaticYs.some((y) => Math.abs(currentY - y) <= 3)) {
         return;
       }
-      // Manual scrollbar drag or anchor scroll: yield immediately instead of fighting the user.
+      // Native touch momentum, manual scrollbar drag, or anchor scroll: yield immediately.
       if (raf) {
         cancelAnimationFrame(raf);
         raf = 0;
@@ -696,6 +750,7 @@ export default function FrameFlow() {
       lastTick = 0;
       lastDirection = 0;
       recentProgrammaticYs.length = 0;
+      stopGlide();
       position = clamp(currentY - storyStart, 0, storyDistance);
       goal = position;
       updateFooter();
@@ -704,13 +759,27 @@ export default function FrameFlow() {
 
     const sync = () => {
       if (!frameCount) return;
+      const prevDistance = storyDistance;
+      measure();
+      if ((gliding || controlling) && raf) {
+        const safePrev = Math.max(1, prevDistance);
+        position = clamp((position / safePrev) * storyDistance, 0, storyDistance);
+        goal = clamp((goal / safePrev) * storyDistance, 0, storyDistance);
+        if (gliding) {
+          const endY = Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
+          glideY = clamp(window.scrollY, 0, endY);
+        }
+        updateFooter();
+        render();
+        return;
+      }
       if (raf) cancelAnimationFrame(raf);
       raf = 0;
       lastTick = 0;
       lastDirection = 0;
       controlling = false;
       recentProgrammaticYs.length = 0;
-      measure();
+      stopGlide();
       position = clamp(window.scrollY - storyStart, 0, storyDistance);
       goal = position;
       updateFooter();
@@ -718,6 +787,7 @@ export default function FrameFlow() {
     };
 
     jumpToFractionRef.current = (fraction: number) => {
+      stopGlide();
       const targetPos = clamp(fraction, 0, 1) * storyDistance;
       if (reducedMotion || window.scrollY > storyStart + storyDistance + 2) {
         window.scrollTo({ top: storyStart + targetPos, behavior: reducedMotion ? 'auto' : 'smooth' });
@@ -731,11 +801,37 @@ export default function FrameFlow() {
       if (!raf) raf = requestAnimationFrame(tick);
     };
 
+    toggleGlideRef.current = () => {
+      if (gliding) {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        controlling = false;
+        lastTick = 0;
+        recentProgrammaticYs.length = 0;
+        stopGlide();
+        return;
+      }
+      measure();
+      const endY = Math.max(storyStart + storyDistance, document.documentElement.scrollHeight - window.innerHeight);
+      if (reducedMotion) {
+        window.scrollTo({ top: endY, behavior: 'auto' });
+        return;
+      }
+      if (window.scrollY >= endY - 4) return;
+      glideY = window.scrollY;
+      glideStartTime = 0;
+      lastTick = 0;
+      gliding = true;
+      controlling = true;
+      setIsGliding(true);
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('touchstart', onTouchStart, { passive: true });
-    window.addEventListener('touchmove', onTouchMove, { passive: false });
-    window.addEventListener('touchend', onTouchEnd);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', sync);
     window.visualViewport?.addEventListener('resize', sync);
@@ -750,11 +846,11 @@ export default function FrameFlow() {
       active = false;
       if (raf) cancelAnimationFrame(raf);
       jumpToFractionRef.current = () => {};
+      toggleGlideRef.current = () => {};
+      setIsGliding(false);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('wheel', onWheel);
       window.removeEventListener('touchstart', onTouchStart);
-      window.removeEventListener('touchmove', onTouchMove);
-      window.removeEventListener('touchend', onTouchEnd);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', sync);
       window.visualViewport?.removeEventListener('resize', sync);
@@ -770,6 +866,9 @@ export default function FrameFlow() {
   const goToStart = (event: React.MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
     jumpToFractionRef.current(0);
+  };
+  const toggleGlide = () => {
+    toggleGlideRef.current();
   };
 
   return (
@@ -841,7 +940,17 @@ export default function FrameFlow() {
             <div className="film-timeline" aria-hidden="true">
               <span ref={timelineBarRef} />
             </div>
-            <span className="film-scroll-hint">SCROLL TO FOLLOW THE FLOW ↓</span>
+            <span className="film-scroll-hint">{variant === 'mobile' ? 'SWIPE TO EXPLORE' : 'SCROLL TO FOLLOW THE FLOW ↓'}</span>
+            <button
+              ref={glideBtnRef}
+              type="button"
+              className={`mobile-glide-btn${isGliding ? ' is-gliding' : ''}`}
+              onClick={toggleGlide}
+              aria-pressed={isGliding}
+            >
+              {isGliding ? 'PAUSE GLIDE' : 'GLIDE TO END'}
+              <span aria-hidden="true">{isGliding ? '❚❚' : '↓'}</span>
+            </button>
           </section>
         </div>
       </main>
